@@ -1510,6 +1510,28 @@ function registerLinkScheme() {
   }
 }
 
+// The app page is only loaded once the backend is up and saved settings have
+// moved over. Until then the main window shows this splash, so the user gets
+// a window at once instead of waiting for the backend with nothing on screen.
+let appPageReady = false;
+const SPLASH_URL =
+  "data:text/html;charset=utf-8," +
+  encodeURIComponent(`<!DOCTYPE html><html><head><meta charset="utf-8">
+<title>Termix</title><style>
+html,body{margin:0;height:100%;background:#0f0f14;color:#e6e6ea;
+font-family:system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-app-region:drag;
+display:flex;align-items:center;justify-content:center;flex-direction:column;gap:18px;user-select:none}
+.s{width:28px;height:28px;border:3px solid #2a2a33;border-top-color:#e6e6ea;border-radius:50%;
+animation:r .8s linear infinite}@keyframes r{to{transform:rotate(360deg)}}
+p{margin:0;font-size:13px;opacity:.6;letter-spacing:.04em}
+</style></head><body><div class="s"></div><p>Termix</p></body></html>`);
+
+function loadAppPage(win) {
+  win.loadURL(appProtocol.APP_INDEX_URL).catch((err) => {
+    console.error("Failed to load file:", err);
+  });
+}
+
 function createWindow() {
   if (!canOpenWindow) return;
   const appVersion = app.getVersion();
@@ -1529,6 +1551,8 @@ function createWindow() {
     minWidth: 800,
     minHeight: 600,
     title: "Termix",
+    // Matches the splash, so the window is not white before it paints.
+    backgroundColor: "#0f0f14",
     // The app draws its own title bar so it follows the active theme. macOS
     // keeps the traffic lights on top of it, Windows and Linux get the
     // native controls as an overlay whose colors the renderer keeps in sync.
@@ -1616,10 +1640,12 @@ function createWindow() {
   if (isDev) {
     mainWindow.loadURL("http://localhost:5173");
     mainWindow.webContents.openDevTools();
+  } else if (appPageReady) {
+    loadAppPage(mainWindow);
   } else {
-    mainWindow.loadURL(appProtocol.APP_INDEX_URL).catch((err) => {
-      console.error("Failed to load file:", err);
-    });
+    // The backend is still starting: show the splash now, and the app page
+    // once startup calls loadAppPage.
+    mainWindow.loadURL(SPLASH_URL).catch(() => {});
   }
 
   mainWindow.webContents.session.webRequest.onHeadersReceived(
@@ -2295,6 +2321,11 @@ app.whenReady().then(async () => {
 
   if (!isDev) {
     backendPort = await findBackendPort();
+    // The window opens on the splash first; its preload needs the port, so
+    // this comes after findBackendPort and before the backend is up.
+    canOpenWindow = true;
+    createWindow();
+    logToFile("Main window opened with splash");
     const result = await startBackendServer();
     logToFile("startBackendServer result:", result);
   } else {
@@ -2339,7 +2370,12 @@ app.whenReady().then(async () => {
 
   createTray();
   canOpenWindow = true;
-  createWindow();
+  appPageReady = true;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    loadAppPage(mainWindow);
+  } else {
+    createWindow();
+  }
   startAppUpdater();
   desktopSettings.removeOldSyncFiles();
   tempFileManager.cleanupExpired();

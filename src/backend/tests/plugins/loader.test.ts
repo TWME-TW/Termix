@@ -335,6 +335,51 @@ describe("PluginLoader dependency resolution", () => {
     expect(loader.get("gamma")?.state).toBe("blocked");
     expect(loader.get("gamma")?.lastError).toMatch(/not installed/);
   });
+
+  it("starts independent plugins together and dependents after them", async () => {
+    const marker = path.join(tempRoot("termix-parallel-"), "events.txt");
+    const record = (id: string) => `
+      import fs from "node:fs";
+      export async function activate() {
+        fs.appendFileSync(${JSON.stringify(marker)}, "start ${id}\\n");
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        fs.appendFileSync(${JSON.stringify(marker)}, "end ${id}\\n");
+      }
+    `;
+
+    const bundled = tempRoot("termix-bundled-");
+    const user = tempRoot("termix-data-");
+    createFixturePlugin({
+      id: "alpha",
+      root: bundled,
+      backendSource: record("alpha"),
+    });
+    createFixturePlugin({
+      id: "beta",
+      root: bundled,
+      backendSource: record("beta"),
+    });
+    createFixturePlugin({
+      id: "gamma",
+      root: bundled,
+      backendSource: record("gamma"),
+      manifestOverrides: { dependencies: { alpha: "^1.0.0" } },
+    });
+    setRoots(bundled, user);
+
+    const loader = new PluginLoader();
+    await loader.loadAll();
+    const result = await loader.activateAll(["gamma", "alpha", "beta"]);
+
+    expect(result.activated).toEqual(["alpha", "gamma", "beta"]);
+    const events = fs.readFileSync(marker, "utf8").trim().split("\n");
+    // alpha and beta overlap: both start before either ends.
+    expect(events.slice(0, 2).sort()).toEqual(["start alpha", "start beta"]);
+    // gamma waits for its dependency.
+    expect(events.indexOf("start gamma")).toBeGreaterThan(
+      events.indexOf("end alpha"),
+    );
+  });
 });
 
 describe("PluginLoader lifecycle", () => {

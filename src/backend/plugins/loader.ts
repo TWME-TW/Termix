@@ -12,6 +12,7 @@
 
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import semver from "semver";
 import * as tar from "tar";
@@ -28,6 +29,19 @@ import {
   LEGACY_OFFICIAL_ERROR,
 } from "./isolation.js";
 import { getPluginRunner } from "./sandbox/runner.js";
+
+/**
+ * How many plugin processes start at once on boot. Each one is a separate
+ * Node process that takes a few hundred ms to come up, so starting them one
+ * after another made the boot take seconds per handful of plugins.
+ * TERMIX_PLUGIN_START_CONCURRENCY=1 restores the old one-at-a-time start.
+ */
+function pluginStartConcurrency(): number {
+  const raw = Number(process.env.TERMIX_PLUGIN_START_CONCURRENCY);
+  if (Number.isInteger(raw) && raw >= 1) return raw;
+  // One process per CPU thread: more only makes them fight for the CPU.
+  return Math.min(16, Math.max(2, os.availableParallelism()));
+}
 import { getLocalVersion } from "../utils/app-version.js";
 import type { PluginManifest } from "@termix-ssh/plugin-sdk/manifest";
 import {
@@ -190,6 +204,11 @@ export class PluginLoader {
   private readonly bundledVersions = new Map<string, string>();
   /** Activation order, so shutdown can run it backwards. */
   private activationOrder: string[] = [];
+  /**
+   * Plugin data migrations run one at a time even when plugin processes
+   * start in parallel: they share the database and runPluginDataMoves.
+   */
+  private migrationQueue: Promise<unknown> = Promise.resolve();
   /**
    * Bundled plugins an admin uninstalled. The shipped copy is ignored as if
    * it were not there, so a reinstall from the registry loads as a normal
@@ -743,19 +762,21 @@ export class PluginLoader {
       if (!resolution.satisfied) {
         throw new Error(`Plugin ${plugin.id} ${resolution.errors.join("; ")}`);
       }
-      const { migratePlugin } = await import("./data.js");
-      const applied = await migratePlugin(plugin.id, plugin.dir, {
-        bundled:
-          plugin.source === "bundled" || plugin.signedTier === "official",
+      await this.serializeMigration(async () => {
+        const { migratePlugin } = await import("./data.js");
+        const applied = await migratePlugin(plugin.id, plugin.dir, {
+          bundled:
+            plugin.source === "bundled" || plugin.signedTier === "official",
+        });
+        if (
+          applied.length > 0 ||
+          plugin.manifest.contributes?.settings?.admin?.length
+        ) {
+          const { runPluginDataMoves } =
+            await import("../upgrade/plugin-data-moves.js");
+          await runPluginDataMoves();
+        }
       });
-      if (
-        applied.length > 0 ||
-        plugin.manifest.contributes?.settings?.admin?.length
-      ) {
-        const { runPluginDataMoves } =
-          await import("../upgrade/plugin-data-moves.js");
-        await runPluginDataMoves();
-      }
 
       const noop = () => undefined;
       plugin.handle = createPluginHandle(plugin.id, {
@@ -841,7 +862,7 @@ export class PluginLoader {
       });
     }
 
-    for (const id of order) {
+    const activateOne = async (id: string) => {
       try {
         await this.activate(id);
         activated.push(id);
@@ -854,9 +875,51 @@ export class PluginLoader {
           { operation: "plugin_activate" },
         );
       }
+    };
+
+    // Plugins start in waves: every plugin in a wave depends (directly or
+    // optionally) only on plugins of earlier waves, so a wave's plugins can
+    // start side by side while dependency order still holds between waves.
+    for (const wave of this.activationWaves(order)) {
+      await runLimited(wave, pluginStartConcurrency(), activateOne);
     }
+    // Keep the dependency order for shutdown, whichever finished first.
+    activated.sort((a, b) => order.indexOf(a) - order.indexOf(b));
+    this.activationOrder.sort((a, b) => {
+      const ia = order.indexOf(a);
+      const ib = order.indexOf(b);
+      return (ia < 0 ? order.length : ia) - (ib < 0 ? order.length : ib);
+    });
 
     return { activated, blocked, failed };
+  }
+
+  /** Splits an order from resolveOrder into waves that may start together. */
+  private activationWaves(order: string[]): string[][] {
+    const level = new Map<string, number>();
+    const waves: string[][] = [];
+    for (const id of order) {
+      const manifest = this.plugins.get(id)?.manifest;
+      let wave = 0;
+      for (const dependencyId of [
+        ...Object.keys(manifest?.dependencies ?? {}),
+        ...Object.keys(manifest?.optionalDependencies ?? {}),
+      ]) {
+        const dependencyLevel = level.get(dependencyId);
+        if (dependencyLevel !== undefined) {
+          wave = Math.max(wave, dependencyLevel + 1);
+        }
+      }
+      level.set(id, wave);
+      (waves[wave] ??= []).push(id);
+    }
+    return waves.filter(Boolean);
+  }
+
+  private serializeMigration<T>(run: () => Promise<T>): Promise<T> {
+    const next = this.migrationQueue.then(run, run);
+    this.migrationQueue = next.catch(() => {});
+    return next;
   }
 
   async deactivate(pluginId: string): Promise<void> {
@@ -1088,4 +1151,22 @@ export async function removeStaleStaging(): Promise<void> {
       .rm(path.join(root, entry.name), { recursive: true, force: true })
       .catch(() => {});
   }
+}
+
+/** Runs task over items with at most limit of them in flight at once. */
+async function runLimited<T>(
+  items: T[],
+  limit: number,
+  task: (item: T) => Promise<void>,
+): Promise<void> {
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const item = items[next++];
+      await task(item);
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, worker),
+  );
 }
